@@ -309,6 +309,7 @@ class SearchSession:
             for target in self.targets
         }
         self._stop = threading.Event()
+        self._last_observation_emit: dict[tuple[str, int | None], float] = {}
         self._worker: threading.Thread | None = None
         self._reader: LatestFrameReader | None = None
         self._preview_stop = threading.Event()
@@ -1672,6 +1673,13 @@ class SearchSession:
                         self.metrics.match_stage_counts.get("associated", 0)
                         + len(association_by_face)
                     )
+                self._emit_similarity_observations(
+                    accepted_faces,
+                    now=now,
+                    ranked_matches_by_face=ranked_matches_by_face,
+                    association_by_face=association_by_face,
+                    policies_by_face=policies_by_face,
+                )
                 for face_index, track_id in association_by_face.items():
                     self._track_tiers[track_id] = policies_by_face[face_index].tier
                 live_track_ids = {track.track_id for track in all_tracks}
@@ -2136,6 +2144,66 @@ class SearchSession:
     def _record_inference_timing(self, stage: str, latency_ms: float) -> None:
         with self._lock:
             self.metrics.stage_latencies_ms.setdefault(stage, []).append(latency_ms)
+
+    def _emit_similarity_observations(
+        self,
+        faces: list[FaceObservation],
+        *,
+        now: float,
+        ranked_matches_by_face: dict[int, list[tuple[str, float]]],
+        association_by_face: dict[int, int],
+        policies_by_face: dict[int, FaceMatchPolicy],
+    ) -> None:
+        if not faces or not self._active_targets:
+            return
+        threshold = float(getattr(self.settings, "observation_emit_similarity_threshold", 0.5))
+        interval = float(getattr(self.settings, "observation_emit_interval_seconds", 0.5))
+        best_by_target: dict[str, tuple[float, int, FaceObservation]] = {}
+        for face_index, face in enumerate(faces):
+            for target_id, similarity in ranked_matches_by_face.get(id(face)) or ():
+                if target_id not in self._active_targets or similarity <= threshold:
+                    continue
+                previous = best_by_target.get(target_id)
+                if previous is None or similarity > previous[0]:
+                    best_by_target[target_id] = (similarity, face_index, face)
+        if not best_by_target:
+            return
+        emitted_at_ms = int(time.time() * 1000)
+        for target_id, (similarity, face_index, face) in best_by_target.items():
+            target = self._active_targets.get(target_id)
+            if target is None:
+                continue
+            track_id = association_by_face.get(face_index)
+            throttle_key = (target_id, track_id)
+            last_emit = self._last_observation_emit.get(throttle_key, -1e9)
+            if now - last_emit + 1e-9 < interval:
+                continue
+            self._last_observation_emit[throttle_key] = now
+            policy = policies_by_face.get(face_index)
+            rejection_reason: str | None = None
+            if not face.accepted and face.rejection_reasons:
+                rejection_reason = ",".join(face.rejection_reasons)
+            elif track_id is None:
+                rejection_reason = "unassociated"
+            elif policy is not None and face.detection_score < policy.min_detection_score:
+                rejection_reason = "low_detection_score"
+            elif policy is not None and similarity < policy.threshold:
+                rejection_reason = f"below_threshold({policy.threshold:.2f})"
+            payload: dict[str, Any] = {
+                "search_id": self.search_id,
+                "target_id": target_id,
+                "target_name": target.name,
+                "timestamp_ms": emitted_at_ms,
+                "similarity": round(float(similarity), 4),
+                "quality": round(float(face.quality), 4) if face.quality is not None else None,
+                "track_id": track_id,
+                "tier": policy.tier if policy is not None else None,
+                "required_similarity": round(float(policy.threshold), 4)
+                if policy is not None
+                else None,
+                "rejection_reason": rejection_reason,
+            }
+            self.events.publish("similarity_observation", payload)
 
     def _record_target_observations(
         self,

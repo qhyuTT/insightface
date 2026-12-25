@@ -242,6 +242,8 @@ class Settings(BaseSettings):
     departure_similarity_margin: float = Field(default=0.05, ge=0.0, le=1.0)
     confirmed_track_grace_seconds: float = Field(default=2.0, ge=0, le=3600)
     candidate_emit_interval_seconds: float = Field(default=0.5, ge=0, le=3600)
+    observation_emit_similarity_threshold: float = Field(default=0.5, ge=-1.0, le=1.0)
+    observation_emit_interval_seconds: float = Field(default=0.5, ge=0, le=3600)
     face_track_iou_threshold: float = Field(default=0.25, ge=0.0, le=1.0)
     face_track_buffer_seconds: float = Field(default=1.0, gt=0)
     face_fallback_enabled: bool = True
